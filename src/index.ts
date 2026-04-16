@@ -120,35 +120,32 @@ async function searchProducts(args: {
 async function getItemDetails(args: { item_id: string }): Promise<string> {
   const page = await newPage();
   try {
+    // Warm up session via search page — direct item links trigger bot detection
+    await page.goto(ebayUrl("/sch/i.html?_nkw=tablet"), { waitUntil: "domcontentloaded" });
+    try { await page.waitForSelector(".s-card", { timeout: 5000 }); } catch { /* ok */ }
     await page.goto(ebayUrl(`/itm/${args.item_id}`), { waitUntil: "domcontentloaded" });
+    try { await page.waitForSelector("h1", { timeout: 5000 }); } catch { /* ok */ }
 
     const details = await page.evaluate(() => {
       const get = (sel: string) =>
         document.querySelector(sel)?.textContent?.trim() ?? "";
 
-      const title = get("h1.x-item-title__mainTitle span") || get(".x-item-title span");
-      const price =
-        get(".x-price-primary span.ux-textspans") || get(".x-bin-price__content span");
-      const condition = get(".x-item-condition-text span");
+      const title = get("h1 span.ux-textspans") || get("h1");
+      const price = get("[class*=x-price-primary] span.ux-textspans--BOLD") ||
+        get("[class*=x-price-primary] span");
+      const condition = get(".x-item-condition-text .ux-textspans");
       const seller =
-        get(".x-seller-account-text") || get(".ux-seller-section__item--seller a");
+        get(".ux-seller-section__item--seller a") || get(".x-seller-account-text");
       const sellerRating = get(".ux-seller-section__item--feedback");
-      const shipping = get(".ux-labels-values--shipping .ux-textspans");
-      const location = get(".ux-labels-values--toEstimatedDelivery .ux-textspans") ||
-        get(".ux-labels-values--ships-from .ux-textspans");
-      const returns = get(".ux-labels-values--returns .ux-textspans");
-
-      // Auction info
       const bids = get(".x-bid-count") || get(".vi-qtyS-bid-cnt");
       const timeLeft = get(".x-time-left .ux-textspans") || get(".vi-tm-left");
-      const buyItNowPrice = get(".x-bin-price__content .x-price-primary span");
+      const buyItNowPrice = get(".x-bin-price__content [class*=x-price-primary] span");
 
-      // Description snippet
+      // All label/value pairs (shipping, location, returns, specs, etc.)
       const descItems: string[] = [];
-      document.querySelectorAll(".ux-labels-values__labels-content").forEach((el) => {
-        const label = el.textContent?.trim() ?? "";
-        const value =
-          el.parentElement?.querySelector(".ux-labels-values__values-content")?.textContent?.trim() ?? "";
+      document.querySelectorAll(".ux-labels-values").forEach((el) => {
+        const label = el.querySelector(".ux-labels-values__labels")?.textContent?.trim() ?? "";
+        const value = el.querySelector(".ux-labels-values__values")?.textContent?.trim() ?? "";
         if (label && value) descItems.push(`${label}: ${value}`);
       });
 
@@ -167,9 +164,6 @@ async function getItemDetails(args: { item_id: string }): Promise<string> {
         timeLeft,
         seller,
         sellerRating,
-        shipping,
-        location,
-        returns,
         specs: descItems.slice(0, 20),
         images: images.slice(0, 5),
       };
