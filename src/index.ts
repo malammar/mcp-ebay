@@ -8,16 +8,33 @@ import {
   Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import { chromium, Browser, Page } from "playwright";
+import * as fs from "fs";
 
 // ─── Browser singleton ───────────────────────────────────────────────────────
 
 let browser: Browser | null = null;
 
+/**
+ * Returns the path to the full Chromium binary if available. Passing this as
+ * executablePath forces Playwright to use the full Chrome binary instead of
+ * chrome-headless-shell, which can crash on JavaScript-heavy pages (e.g. eBay)
+ * in some environments. Falls back to Playwright's default if unavailable.
+ */
+function fullChromiumPath(): string | undefined {
+  try {
+    const p = chromium.executablePath();
+    return fs.existsSync(p) ? p : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 async function getBrowser(): Promise<Browser> {
   if (!browser || !browser.isConnected()) {
     browser = await chromium.launch({
       headless: true,
-      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+      executablePath: fullChromiumPath(),
+      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
     });
   }
   return browser;
@@ -25,11 +42,13 @@ async function getBrowser(): Promise<Browser> {
 
 async function newPage(): Promise<Page> {
   const b = await getBrowser();
-  const page = await b.newPage();
-  await page.setExtraHTTPHeaders({
-    "Accept-Language": "en-US,en;q=0.9",
+  const ctx = await b.newContext({
+    userAgent:
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    viewport: { width: 1280, height: 800 },
+    locale: "en-US",
   });
-  return page;
+  return ctx.newPage();
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -69,19 +88,27 @@ async function searchProducts(args: {
     if (args.sort) params.set("_sop", args.sort);
 
     await page.goto(ebayUrl(`/sch/i.html?${params}`), { waitUntil: "domcontentloaded" });
+    try { await page.waitForSelector(".s-card", { timeout: 5000 }); } catch { /* no results */ }
 
     const items = await page.evaluate((maxResults: number) => {
-      const cards = Array.from(document.querySelectorAll(".s-item")).slice(0, maxResults);
+      const cards = Array.from(document.querySelectorAll(".s-card")).slice(0, maxResults + 5);
       return cards.map((card) => {
-        const title = card.querySelector(".s-item__title")?.textContent?.trim() ?? "";
-        const price = card.querySelector(".s-item__price")?.textContent?.trim() ?? "";
-        const url = (card.querySelector(".s-item__link") as HTMLAnchorElement)?.href ?? "";
-        const condition = card.querySelector(".SECONDARY_INFO")?.textContent?.trim() ?? "";
-        const shipping = card.querySelector(".s-item__shipping")?.textContent?.trim() ?? "";
-        const bids = card.querySelector(".s-item__bids")?.textContent?.trim() ?? "";
+        const title =
+          card.querySelector(".s-card__title")?.textContent
+            ?.replace("Opens in a new window or tab", "")
+            ?.trim() ?? "";
+        const price = card.querySelector(".s-card__price")?.textContent?.trim() ?? "";
+        const url = (card.querySelector("a.s-card__link") as HTMLAnchorElement)?.href ?? "";
+        const condition = card.querySelector(".s-card__subtitle")?.textContent?.trim() ?? "";
+        const rows = Array.from(card.querySelectorAll(".s-card__attribute-row span"))
+          .map((el) => el.textContent?.trim())
+          .filter(Boolean) as string[];
+        const shipping = rows.find((t) => /delivery|shipping/i.test(t)) ?? "";
+        const bids = "";
         const itemId = url.match(/\/itm\/(\d+)/)?.[1] ?? "";
         return { itemId, title, price, condition, shipping, bids, url };
-      }).filter((i) => i.title && i.title !== "Shop on eBay");
+      }).filter((i) => i.title && i.title !== "Shop on eBay" && i.itemId && i.itemId !== "123456")
+        .slice(0, maxResults);
     }, args.max_results ?? 10);
 
     return JSON.stringify({ query: args.query, count: items.length, results: items }, null, 2);

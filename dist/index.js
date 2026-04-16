@@ -6798,12 +6798,12 @@ var require_dist = __commonJS({
         throw new Error(`Unknown format "${name}"`);
       return f;
     };
-    function addFormats(ajv, list, fs, exportName) {
+    function addFormats(ajv, list, fs2, exportName) {
       var _a2;
       var _b;
       (_a2 = (_b = ajv.opts.code).formats) !== null && _a2 !== void 0 ? _a2 : _b.formats = (0, codegen_1._)`require("ajv-formats/dist/formats").${exportName}`;
       for (const f of list)
-        ajv.addFormat(f, fs[f]);
+        ajv.addFormat(f, fs2[f]);
     }
     module2.exports = exports2 = formatsPlugin;
     Object.defineProperty(exports2, "__esModule", { value: true });
@@ -17563,10 +17563,9 @@ var ProgressTokenSchema = union([string2(), number2().int()]);
 var CursorSchema = string2();
 var TaskCreationParamsSchema = looseObject({
   /**
-   * Time in milliseconds to keep task results available after completion.
-   * If null, the task has unlimited lifetime until manually cleaned up.
+   * Requested duration in milliseconds to retain task from creation.
    */
-  ttl: union([number2(), _null3()]).optional(),
+  ttl: number2().optional(),
   /**
    * Time in milliseconds to wait between task status requests.
    */
@@ -17866,7 +17865,11 @@ var ClientCapabilitiesSchema = object2({
   /**
    * Present if the client supports task creation.
    */
-  tasks: ClientTasksCapabilitySchema.optional()
+  tasks: ClientTasksCapabilitySchema.optional(),
+  /**
+   * Extensions that the client supports. Keys are extension identifiers (vendor-prefix/extension-name).
+   */
+  extensions: record(string2(), AssertObjectSchema).optional()
 });
 var InitializeRequestParamsSchema = BaseRequestParamsSchema.extend({
   /**
@@ -17927,7 +17930,11 @@ var ServerCapabilitiesSchema = object2({
   /**
    * Present if the server supports task creation.
    */
-  tasks: ServerTasksCapabilitySchema.optional()
+  tasks: ServerTasksCapabilitySchema.optional(),
+  /**
+   * Extensions that the server supports. Keys are extension identifiers (vendor-prefix/extension-name).
+   */
+  extensions: record(string2(), AssertObjectSchema).optional()
 });
 var InitializeResultSchema = ResultSchema.extend({
   /**
@@ -18119,6 +18126,12 @@ var ResourceSchema = object2({
    * The MIME type of this resource, if known.
    */
   mimeType: optional(string2()),
+  /**
+   * The size of the raw resource content, in bytes (i.e., before base64 encoding or any tokenization), if known.
+   *
+   * This can be used by Hosts to display file sizes and estimate context window usage.
+   */
+  size: optional(number2()),
   /**
    * Optional annotations for the client.
    */
@@ -19303,6 +19316,10 @@ var Protocol = class {
     this._progressHandlers.clear();
     this._taskProgressTokens.clear();
     this._pendingDebouncedNotifications.clear();
+    for (const info of this._timeoutInfo.values()) {
+      clearTimeout(info.timeoutId);
+    }
+    this._timeoutInfo.clear();
     for (const controller of this._requestHandlerAbortControllers.values()) {
       controller.abort();
     }
@@ -19433,7 +19450,9 @@ var Protocol = class {
         await capturedTransport?.send(errorResponse);
       }
     }).catch((error2) => this._onerror(new Error(`Failed to send response: ${error2}`))).finally(() => {
-      this._requestHandlerAbortControllers.delete(request.id);
+      if (this._requestHandlerAbortControllers.get(request.id) === abortController) {
+        this._requestHandlerAbortControllers.delete(request.id);
+      }
     });
   }
   _onprogress(notification) {
@@ -20829,23 +20848,34 @@ var StdioServerTransport = class {
 
 // src/index.ts
 var import_playwright = require("playwright");
+var fs = __toESM(require("fs"));
 var browser = null;
+function fullChromiumPath() {
+  try {
+    const p = import_playwright.chromium.executablePath();
+    return fs.existsSync(p) ? p : void 0;
+  } catch {
+    return void 0;
+  }
+}
 async function getBrowser() {
   if (!browser || !browser.isConnected()) {
     browser = await import_playwright.chromium.launch({
       headless: true,
-      args: ["--no-sandbox", "--disable-setuid-sandbox"]
+      executablePath: fullChromiumPath(),
+      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"]
     });
   }
   return browser;
 }
 async function newPage() {
   const b = await getBrowser();
-  const page = await b.newPage();
-  await page.setExtraHTTPHeaders({
-    "Accept-Language": "en-US,en;q=0.9"
+  const ctx = await b.newContext({
+    userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    viewport: { width: 1280, height: 800 },
+    locale: "en-US"
   });
-  return page;
+  return ctx.newPage();
 }
 function ebayUrl(path) {
   return `https://www.ebay.com${path}`;
@@ -20873,18 +20903,23 @@ async function searchProducts(args) {
     if (args.sort)
       params.set("_sop", args.sort);
     await page.goto(ebayUrl(`/sch/i.html?${params}`), { waitUntil: "domcontentloaded" });
+    try {
+      await page.waitForSelector(".s-card", { timeout: 5e3 });
+    } catch {
+    }
     const items = await page.evaluate((maxResults) => {
-      const cards = Array.from(document.querySelectorAll(".s-item")).slice(0, maxResults);
+      const cards = Array.from(document.querySelectorAll(".s-card")).slice(0, maxResults + 5);
       return cards.map((card) => {
-        const title = card.querySelector(".s-item__title")?.textContent?.trim() ?? "";
-        const price = card.querySelector(".s-item__price")?.textContent?.trim() ?? "";
-        const url2 = card.querySelector(".s-item__link")?.href ?? "";
-        const condition = card.querySelector(".SECONDARY_INFO")?.textContent?.trim() ?? "";
-        const shipping = card.querySelector(".s-item__shipping")?.textContent?.trim() ?? "";
-        const bids = card.querySelector(".s-item__bids")?.textContent?.trim() ?? "";
+        const title = card.querySelector(".s-card__title")?.textContent?.replace("Opens in a new window or tab", "")?.trim() ?? "";
+        const price = card.querySelector(".s-card__price")?.textContent?.trim() ?? "";
+        const url2 = card.querySelector("a.s-card__link")?.href ?? "";
+        const condition = card.querySelector(".s-card__subtitle")?.textContent?.trim() ?? "";
+        const rows = Array.from(card.querySelectorAll(".s-card__attribute-row span")).map((el) => el.textContent?.trim()).filter(Boolean);
+        const shipping = rows.find((t) => /delivery|shipping/i.test(t)) ?? "";
+        const bids = "";
         const itemId = url2.match(/\/itm\/(\d+)/)?.[1] ?? "";
         return { itemId, title, price, condition, shipping, bids, url: url2 };
-      }).filter((i) => i.title && i.title !== "Shop on eBay");
+      }).filter((i) => i.title && i.title !== "Shop on eBay" && i.itemId && i.itemId !== "123456").slice(0, maxResults);
     }, args.max_results ?? 10);
     return JSON.stringify({ query: args.query, count: items.length, results: items }, null, 2);
   } finally {
